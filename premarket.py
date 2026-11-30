@@ -14,8 +14,10 @@
     下交易日出處置 = 處置迄日 == 今天
 - 除權息：證交所 exRight/TWT48U（除權除息預告表）、櫃買 openapi tpex_exright_prepost
 - 今日法說：公開資訊觀測站 法人說明會一覽表 t100sb02_1（上市→上櫃→興櫃）
+- 新聞 (+)/(-)：工商時報每日「MM／DD盤前」（約 07:15 發布，RSS 證券頻道），h3「利多因子」→(+)、「利空因子」→(-)
 - 交易日：證交所休市日 + 週末
 """
+import html
 import json
 import os
 import re
@@ -44,6 +46,7 @@ US_INDICES = [("DJI", "^DJI"), ("SPX", "^GSPC"), ("NDX", "^NDX"), ("SOX", "^SOX"
 ASIA = [("日本", "^N225"), ("韓國", "^KS11")]
 
 NEWS_PLACEHOLDER = "（新聞待編輯）"
+CTEE_RSS = "https://www.ctee.com.tw/rss_web/livenews/stock"
 
 INCLUDE_ETF = False  # 除權息是否列 ETF（代號 0 開頭）
 
@@ -160,7 +163,75 @@ def section_markets(today):
     asia = "，".join(f"{n} {fmt_pct(q.get(t))}" for n, t in ASIA)
     stocks = sorted(US_STOCKS, key=lambda x: q.get(x[1], -1e9), reverse=True)
     us = "、".join(f"{n} {fmt_pct(q.get(t))}" for n, t in stocks)
-    return f"{idx}\n{asia}\n\n美股重點\n{us}\n\n{NEWS_PLACEHOLDER}"
+    return f"{idx}\n{asia}\n\n美股重點\n{us}"
+
+
+# ─── 新聞 (+)/(-)：工商時報盤前 ────────────────────────────────────────────────
+
+def get_text(url, retries=3):
+    for i in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                return r.read().decode("utf-8", "replace")
+        except Exception:
+            if i == retries - 1:
+                raise
+            time.sleep(2 * (i + 1))
+
+
+def _clean(frag):
+    return html.unescape(re.sub(r"<[^>]+>", "", frag)).strip()
+
+
+def find_ctee_premarket(today):
+    """RSS 證券頻道找標題「M／D盤前」的文章網址（全形／，也容許半形）"""
+    rss = get_text(CTEE_RSS)
+    pat = re.compile(rf"^\s*0?{today.month}\s*[／/]\s*0?{today.day}\s*盤前")
+    for item in re.findall(r"<item>(.*?)</item>", rss, re.S):
+        t = re.search(r"<title>(.*?)</title>", item, re.S)
+        l = re.search(r"<link>(.*?)</link>", item, re.S)
+        if t and l and pat.search(_clean(t.group(1).replace("<![CDATA[", "").replace("]]>", ""))):
+            return l.group(1).strip()
+    return None
+
+
+def parse_ctee_premarket(page):
+    """依序掃 h3（利多因子/利空因子）與 p，回傳 [(sign, 段落)]"""
+    items, sign = [], None
+    for m in re.finditer(r"<h3[^>]*>(.*?)</h3>|<p[^>]*>(.*?)</p>", page, re.S):
+        if m.group(1) is not None:
+            h = _clean(m.group(1))
+            sign = "+" if "利多" in h else "-" if "利空" in h else None
+            continue
+        if not sign:
+            continue
+        t = _clean(m.group(2))
+        if not t or "免責聲明" in t:
+            if "免責聲明" in t:
+                break
+            continue
+        t = re.sub(r"[（(]閱讀全文[：:].*?[）)]\s*$", "", t).strip()
+        items.append((sign, t))
+    return items
+
+
+def section_news(today, wait_until=None):
+    """找不到今天的文章就每 2 分鐘重試，直到 wait_until（避免工商偶爾晚發）"""
+    while True:
+        url = find_ctee_premarket(today)
+        if url or not wait_until or datetime.now() >= wait_until:
+            break
+        log("  工商盤前尚未發布，2 分後重試")
+        time.sleep(120)
+    if not url:
+        log("  ⚠ 找不到工商時報今日盤前")
+        return NEWS_PLACEHOLDER
+    items = parse_ctee_premarket(get_text(url))
+    log(f"  news {len(items)} 則 {url}")
+    if not items:
+        return NEWS_PLACEHOLDER
+    return "\n\n".join(f"({s}){t}" for s, t in items)
 
 
 # ─── 注意自結 ─────────────────────────────────────────────────────────────────
@@ -484,7 +555,7 @@ def send_with_retry(text, limit=3800, tries=5):
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
 
-def build(today):
+def build(today, news_wait=None):
     prev_day = shift_trading_day(today, -1)
     next_day = shift_trading_day(today, 1)
     state = load_state()
@@ -492,6 +563,7 @@ def build(today):
     parts = [f"{tag}盤前市場整理_{today:%Y_%m%d}"]
     for name, fn in [
         ("markets", lambda: section_markets(today)),
+        ("news", lambda: section_news(today, news_wait)),
         ("self_settle", lambda: section_self_settle(prev_day, today, state)),
         ("disposal", lambda: section_disposal(today, prev_day, state)),
         ("exrights", lambda: section_exrights(today, next_day)),
@@ -537,7 +609,9 @@ def main():
             log(f"  sleep {wait:.0f}s until {START_AT[0]:02d}:{START_AT[1]:02d}")
             time.sleep(wait)
 
-    msg = build(today)
+    # 自動/即時執行時，工商盤前若還沒出來最多等到 08:15
+    news_wait = None if (dry or day_arg) else datetime.combine(today, datetime.min.time()).replace(hour=8, minute=15)
+    msg = build(today, news_wait)
     if dry:
         print(msg)
     else:
