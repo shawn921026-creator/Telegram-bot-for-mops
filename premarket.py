@@ -609,8 +609,8 @@ def main():
             log(f"  sleep {wait:.0f}s until {START_AT[0]:02d}:{START_AT[1]:02d}")
             time.sleep(wait)
 
-    # 自動/即時執行時，工商盤前若還沒出來最多等到 08:15
-    news_wait = None if (dry or day_arg) else datetime.combine(today, datetime.min.time()).replace(hour=8, minute=15)
+    # 發今天的（含手動指定今天日期）時，工商盤前若還沒出來最多等到 08:15
+    news_wait = None if (dry or today != date.today()) else datetime.combine(today, datetime.min.time()).replace(hour=8, minute=15)
     msg = build(today, news_wait)
     if dry:
         print(msg)
