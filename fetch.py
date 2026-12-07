@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 MOPS 重大訊息 + 月營收 → Telegram bot
-- 重大訊息：分類後推；財報附圖卡、董事會/澄清補完整內文
+- 重大訊息：分類後推；財報/董事會附圖卡，其餘公告都附完整內文
 - 月營收：每天檢查，新公布就推 YoY/MoM
 """
 import json
@@ -782,12 +782,13 @@ def push_material(item, kind, events):
         if ev:
             events[item["key"]] = ev
 
+    # 取得/處分資產：先放摘要（時間、金額…），下面附完整內文
     if kind == "asset":
         msg = compose_asset(name, code, dt, subject, full_text)
         if msg:
-            return tg_send_long(msg)
+            return tg_send_long(f"{msg}\n\n📄 完整內容:\n{full_text}")
 
-    if kind == "general" or not detail_row:
+    if not detail_row:
         return tg_send_message(compose_general(name, code, dt, subject))
 
     if kind in KINDS_WITH_IMAGE and full_text:
@@ -801,7 +802,7 @@ def push_material(item, kind, events):
         except Exception as e:
             log(f"  ⚠ render/upload image fail: {e}")
 
-    # 其他（澄清等）或圖卡失敗 → 純文字含完整 內文
+    # 一般公告、澄清等，或圖卡失敗 → 純文字含完整內文
     body = compose_with_detail(icon, name, code, dt, subject, detail_row)
     return tg_send_long(body)
 

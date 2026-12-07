@@ -10,6 +10,7 @@ Cover 個股重大訊息 → Notion「重訊追蹤」資料庫（投資集散地
 """
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -32,11 +33,28 @@ COVER = [
     "6920", "3105",
 ]
 
-KIND_LABEL = {
-    "financial_report": "財報", "self_settle": "自結", "board_meeting": "董事會決議",
-    "clarification": "澄清/說明", "asset": "取得/處分資產", "investor_conf": "法說會",
-    "board_date": "財報董事會日期", "monthly_revenue_announce": "月營收", "general": "一般公告",
-}
+# Notion「類別」：依主旨關鍵字分類，由上往下第一個命中的就是答案（順序有意義）
+CLS_VERSION = 2   # 改了 RULES 就 +1，下次執行會把資料庫既有列全部重新分類
+RULES = [
+    ("注意股/澄清", r"注意交易資訊|澄清|不實"),
+    ("法說會", r"受邀|法人說明會|法說|論壇|Corporate Day|Conference|CONFERENCE|座談會|路演|NDR|業績發表會|Access Day|Tech Trip|CEO Week"),
+    ("人事異動", r"異動|更換會計師|永續長|推舉.{0,3}董事長|新任|辭任|解任"),
+    ("投資/併購", r"受讓|股份交換|增加投資|設立.{0,8}子公司|現金增資子公司|收購|合併案|取得.{0,10}股權"),
+    ("股利", r"股利|盈餘分配|盈餘轉增資"),
+    ("資金貸與/背書", r"資金貸與|背書保證"),   # 要在籌資前面：「新增資金貸與」含「增資」
+    ("籌資/股本", r"現金增資|轉換公司債|可轉換|可轉債|增資|減資|限制員工權利新股|員工認股權|庫藏股|私募|贖回"),
+    ("財報/營收", r"財務報告|財務報表|財報|自結|自行結算|營業額|營收|營業收入|財務數據|iXBRL"),
+    ("土地/廠房", r"土地|廠房|建廠|擴廠|增建|委建|興建|窯爐|冷修|不動產|廠務工程|配套工程|建物"),
+    ("設備採購", r"設備"),
+]
+
+
+def classify(subject):
+    s = re.sub(r"\s+", "", subject or "")   # 主旨常有斷行空白，先去掉
+    for name, pat in RULES:
+        if re.search(pat, s):
+            return name
+    return "其他"
 
 
 def notion(method, path, payload=None, tries=5):
@@ -76,7 +94,7 @@ def body_blocks(text):
                        "paragraph": {"rich_text": rt("（觀測站未提供內文）")}}]
 
 
-def create_row(it, kind, full_text):
+def create_row(it, category, full_text):
     blocks = body_blocks(full_text)
     page = notion("POST", "pages", {
         "parent": {"database_id": NOTION_DB},
@@ -85,7 +103,7 @@ def create_row(it, kind, full_text):
             "公司": {"rich_text": rt(it["name"])},
             "股號": {"rich_text": rt(it["code"])},
             "發言時間": {"date": {"start": it["dt"].strftime("%Y-%m-%dT%H:%M:%S+08:00")}},
-            "類別": {"select": {"name": KIND_LABEL.get(kind, "一般公告")}},
+            "類別": {"select": {"name": category}},
             "MOPS鍵": {"rich_text": rt(it["key"])},
         },
         "children": blocks[:100],
@@ -116,13 +134,10 @@ def main():
     F.log(f"notion: {len(items)} 則新重訊（first={first}）")
     n = 0
     for it in items:
-        kind = F.categorize(it["subject"])
         detail = F.fetch_material_detail(it["detail_params"]) if it["detail_params"] else None
         full = (detail[-1] or "").strip() if detail and len(detail) >= 9 else ""
-        if kind in ("general", "board_meeting") and F.is_asset_text(full):
-            kind = "asset"
         try:
-            create_row(it, kind, full)
+            create_row(it, classify(it["subject"]), full)
         except Exception as e:
             F.log(f"  ⚠ notion {it['code']} {it['subject'][:20]}: {e}")
             continue
@@ -132,6 +147,36 @@ def main():
         time.sleep(0.4)
     SEEN_FILE.write_text(json.dumps(seen, ensure_ascii=False, indent=0))
     F.log(f"notion: 寫入 {n}/{len(items)}")
+
+    if seen.get("__cls_version__") != CLS_VERSION:
+        reclassify_all()
+        seen["__cls_version__"] = CLS_VERSION
+        SEEN_FILE.write_text(json.dumps(seen, ensure_ascii=False, indent=0))
+
+
+def reclassify_all():
+    """分類規則改版後，把資料庫既有列的「類別」依新規則重算（只改有變的）。"""
+    changed = total = 0
+    cursor = None
+    while True:
+        body = {"page_size": 100}
+        if cursor:
+            body["start_cursor"] = cursor
+        res = notion("POST", f"databases/{NOTION_DB}/query", body)
+        for page in res.get("results", []):
+            props = page["properties"]
+            subject = "".join(t.get("plain_text", "") for t in props["主旨"]["title"])
+            old = (props["類別"].get("select") or {}).get("name")
+            new = classify(subject)
+            total += 1
+            if old != new:
+                notion("PATCH", f"pages/{page['id']}", {"properties": {"類別": {"select": {"name": new}}}})
+                changed += 1
+                time.sleep(0.35)
+        if not res.get("has_more"):
+            break
+        cursor = res.get("next_cursor")
+    F.log(f"notion: 重新分類 {changed}/{total} 列（規則 v{CLS_VERSION}）")
 
 
 if __name__ == "__main__":
