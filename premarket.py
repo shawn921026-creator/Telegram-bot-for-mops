@@ -138,8 +138,16 @@ def fetch_pct(tickers, before, include_today=()):
     out = {}
     for t in tickers:
         try:
-            df = yf.download(t, start=before - timedelta(days=12), end=before + timedelta(days=1),
-                             interval="1d", progress=False, auto_adjust=False)
+            df = None
+            for attempt in range(3):   # yfinance 偶爾逾時或回空表，重試
+                try:
+                    df = yf.download(t, start=before - timedelta(days=12), end=before + timedelta(days=1),
+                                     interval="1d", progress=False, auto_adjust=False, timeout=15)
+                    if df is not None and len(df):
+                        break
+                except Exception:
+                    pass
+                time.sleep(3)
             closes = df[("Close", t)].dropna()
             # 美股取台北今天以前的收盤；日韓 08:00 已開盤，取今天盤中（回測時就是當天收盤）
             closes = closes[closes.index.date <= before] if t in include_today \
