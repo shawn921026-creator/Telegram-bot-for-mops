@@ -622,6 +622,9 @@ def main():
     msg = build(today, news_wait)
     if dry:
         print(msg)
+    elif auto and load_state().get("last_sent") == today.isoformat():
+        # 抓資料要好幾分鐘，期間別的執行（手動 / 另一個觸發）可能已經發了；送出前再確認一次
+        log(f"  {today} 抓資料期間已有其他執行發出，略過")
     else:
         ok = send_with_retry(msg)
         log(f"  sent at {datetime.now():%H:%M:%S} ok={ok}")
