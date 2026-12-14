@@ -4,7 +4,7 @@
 
 資料來源
 - 美股 / 指數：yfinance（前一交易日收盤）
-- 日韓：開盤漲跌幅＝TradingView 即時開盤價 ÷ yfinance 前一日收盤（08:01 抓，抓不到顯示前收）
+- 日韓：開盤漲跌幅＝TradingView 即時開盤價 ÷ yfinance 前一日收盤（08:01 抓，抓不到寫「待編輯」；每天發完另傳一則提醒核對／補上）
 - 注意自結：前一交易日「注意股票」名單（證交所 notice + 櫃買 openapi）
             → 公開資訊觀測站重大訊息「達公布注意交易資訊標準…財務業務」→ 解析單月 EPS / YoY
             上市另以證交所 opendata t187ap04_L（每日重大訊息）補
@@ -47,7 +47,9 @@ US_INDICES = [("DJI", "^DJI"), ("SPX", "^GSPC"), ("NDX", "^NDX"), ("SOX", "^SOX"
 # 日韓（顯示名稱, yfinance ticker 取前收, TradingView symbol 取即時開盤）
 ASIA = [("日本", "^N225", "TVC:NI225"), ("韓國", "^KS11", "TVC:KOSPI")]
 ASIA_OPEN_AT = (8, 1)         # 日韓 09:00 開盤＝台北 08:00；08:01 開始抓開盤價
-ASIA_OPEN_DEADLINE = (8, 5)   # 抓不到就重試到 08:05，再不行改顯示前一日收盤（標「前收」）
+ASIA_OPEN_DEADLINE = (8, 5)   # 抓不到就重試到 08:05，再不行顯示「（待編輯）」並另傳提醒
+ASIA_MISSING = []             # 本次沒抓到開盤價的市場（section_markets 填，main 發提醒）
+ASIA_REMIND = []              # 當天即時發送才非空 → 發完另傳日韓核對提醒（回測不發）
 
 NEWS_PLACEHOLDER = "（新聞待編輯）"
 CTEE_RSS = "https://www.ctee.com.tw/rss_web/livenews/stock"
@@ -224,9 +226,14 @@ def section_markets(today):
     log(f"  quotes {len(q)}/{len(tickers)}")
     opens = fetch_asia_open(today, prev_closes) if live else {}
     idx = "、".join(f"{n} {fmt_pct(q.get(t))}" for n, t in US_INDICES)
-    asia = "，".join(f"{n}開盤 {fmt_pct(opens[t])}" if t in opens
-                    else f"{n} {fmt_pct(q.get(t))}" + ("（前收）" if live else "")
-                    for n, t, _ in ASIA)
+    if live:
+        # 開盤價抓不到（休市、資料源掛掉）：留「待編輯」給使用者自己補，發完另外傳提醒
+        ASIA_MISSING[:] = [n for n, t, _ in ASIA if t not in opens]
+        ASIA_REMIND[:] = [True]
+        asia = "，".join(f"{n}開盤 {fmt_pct(opens[t])}" if t in opens else f"{n}（待編輯）"
+                        for n, t, _ in ASIA)
+    else:
+        asia = "，".join(f"{n} {fmt_pct(q.get(t))}" for n, t, _ in ASIA)
     stocks = sorted(US_STOCKS, key=lambda x: q.get(x[1], -1e9), reverse=True)
     us = "、".join(f"{n} {fmt_pct(q.get(t))}" for n, t in stocks)
     return f"{idx}\n{asia}\n\n美股重點\n{us}"
@@ -686,6 +693,17 @@ def main():
     else:
         ok = send_with_retry(msg)
         log(f"  sent at {datetime.now():%H:%M:%S} ok={ok}")
+        if ok and ASIA_REMIND:
+            # 使用者要求：日韓開盤每天都提醒（有抓到→核對；沒抓到→補上）
+            got = [n for n, _, _ in ASIA if n not in ASIA_MISSING]
+            lines = ["⚠ 提醒：日韓開盤數字"]
+            if got:
+                lines.append(f"・{'、'.join(got)}：已抓到開盤漲跌幅，請自己核對是否正確。")
+            if ASIA_MISSING:
+                lines.append(f"・{'、'.join(ASIA_MISSING)}：開盤價沒抓到（可能休市或資料源異常），"
+                             f"盤前整理裡寫「待編輯」，請自己查正確數字補上。")
+            send_with_retry("\n".join(lines))
+            log(f"  asia reminder sent (missing={ASIA_MISSING})")
         if ok and not day_arg:
             st = load_state()
             st["last_sent"] = today.isoformat()
