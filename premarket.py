@@ -3,7 +3,8 @@
 盤前市場整理 → Telegram（每個交易日 08:00 開始抓，08:20 前發出）
 
 資料來源
-- 美股 / 指數 / 日韓：yfinance（前一交易日收盤）
+- 美股 / 指數：yfinance（前一交易日收盤）
+- 日韓：開盤漲跌幅＝TradingView 即時開盤價 ÷ yfinance 前一日收盤（08:01 抓，抓不到顯示前收）
 - 注意自結：前一交易日「注意股票」名單（證交所 notice + 櫃買 openapi）
             → 公開資訊觀測站重大訊息「達公布注意交易資訊標準…財務業務」→ 解析單月 EPS / YoY
             上市另以證交所 opendata t187ap04_L（每日重大訊息）補
@@ -43,7 +44,10 @@ US_STOCKS = [
     ("Bloom Energy", "BE"), ("SuperMicro", "SMCI"),
 ]
 US_INDICES = [("DJI", "^DJI"), ("SPX", "^GSPC"), ("NDX", "^NDX"), ("SOX", "^SOX")]
-ASIA = [("日本", "^N225"), ("韓國", "^KS11")]
+# 日韓（顯示名稱, yfinance ticker 取前收, TradingView symbol 取即時開盤）
+ASIA = [("日本", "^N225", "TVC:NI225"), ("韓國", "^KS11", "TVC:KOSPI")]
+ASIA_OPEN_AT = (8, 1)         # 日韓 09:00 開盤＝台北 08:00；08:01 開始抓開盤價
+ASIA_OPEN_DEADLINE = (8, 5)   # 抓不到就重試到 08:05，再不行改顯示前一日收盤（標「前收」）
 
 NEWS_PLACEHOLDER = "（新聞待編輯）"
 CTEE_RSS = "https://www.ctee.com.tw/rss_web/livenews/stock"
@@ -132,8 +136,9 @@ def shift_trading_day(d, step):
 
 # ─── 美股 / 指數 ─────────────────────────────────────────────────────────────
 
-def fetch_pct(tickers, before, include_today=()):
-    """before 當天（台北）以前的最後兩個收盤 → 漲跌幅；回測也適用。"""
+def fetch_pct(tickers, before, include_today=(), prev_closes=None):
+    """before 當天（台北）以前的最後兩個收盤 → 漲跌幅；回測也適用。
+    prev_closes 給 dict 時，順便記下每檔「before 以前最後一個收盤」（日韓開盤漲跌幅要用）。"""
     import yfinance as yf
     out = {}
     for t in tickers:
@@ -148,14 +153,60 @@ def fetch_pct(tickers, before, include_today=()):
                 except Exception:
                     pass
                 time.sleep(3)
-            closes = df[("Close", t)].dropna()
-            # 美股取台北今天以前的收盤；日韓 08:00 已開盤，取今天盤中（回測時就是當天收盤）
-            closes = closes[closes.index.date <= before] if t in include_today \
-                else closes[closes.index.date < before]
+            all_closes = df[("Close", t)].dropna()
+            before_closes = all_closes[all_closes.index.date < before]
+            if prev_closes is not None and len(before_closes):
+                prev_closes[t] = float(before_closes.iloc[-1])
+            # 美股取台北今天以前的收盤；回測時日韓取當天收盤
+            closes = all_closes[all_closes.index.date <= before] if t in include_today else before_closes
             if len(closes) >= 2:
                 out[t] = (float(closes.iloc[-1]) / float(closes.iloc[-2]) - 1) * 100
         except Exception as e:
             log(f"  ⚠ {t}: {e}")
+    return out
+
+
+def tv_quotes(symbols):
+    """TradingView scanner（日經、KOSPI 是即時串流）→ {symbol: (現價, 開盤, 漲跌幅%)}"""
+    body = json.dumps({"symbols": {"tickers": list(symbols)},
+                       "columns": ["close", "open", "change"]}).encode()
+    req = urllib.request.Request("https://scanner.tradingview.com/global/scan", data=body,
+                                 headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = json.loads(r.read())
+    return {row["s"]: tuple(row["d"]) for row in data.get("data", [])}
+
+
+def fetch_asia_open(today, prev_closes):
+    """日韓 09:00（台北 08:00）開盤 → 開盤價相對前一日收盤的漲跌幅。
+    yfinance／Yahoo 的日經延遲 15 分、KOSPI 更久，所以開盤價改抓 TradingView 即時報價。
+    驗證：TradingView 漲跌幅回推的前收要等於 yfinance 前收，才代表已是今天這盤
+    （還沒開盤或休市時，TradingView 顯示的是上一盤，會對不上）。"""
+    start = datetime.combine(today, datetime.min.time()).replace(hour=ASIA_OPEN_AT[0], minute=ASIA_OPEN_AT[1])
+    deadline = start.replace(hour=ASIA_OPEN_DEADLINE[0], minute=ASIA_OPEN_DEADLINE[1])
+    wait = (start - datetime.now()).total_seconds()
+    if 0 < wait < 600:
+        time.sleep(wait)
+    out = {}
+    while True:
+        try:
+            q = tv_quotes(sym for _, _, sym in ASIA)
+        except Exception as e:
+            log(f"  ⚠ TradingView: {e}")
+            q = {}
+        for _, t, sym in ASIA:
+            prev = prev_closes.get(t)
+            if t in out or not prev or sym not in q:
+                continue
+            last, op, chg = q[sym]
+            if None in (last, op, chg):
+                continue
+            if abs(last / (1 + chg / 100) / prev - 1) < 0.0005:   # 回推前收 ≈ yfinance 前收
+                out[t] = (op / prev - 1) * 100
+        if len(out) == len(ASIA) or datetime.now() >= deadline:
+            break
+        time.sleep(15)
+    log(f"  asia open {len(out)}/{len(ASIA)}")
     return out
 
 
@@ -164,11 +215,18 @@ def fmt_pct(p):
 
 
 def section_markets(today):
-    tickers = [t for _, t in US_INDICES + ASIA + US_STOCKS]
-    q = fetch_pct(tickers, today, include_today={t for _, t in ASIA})
+    live = today == date.today() and datetime.now().hour < AUTO_CUTOFF_HOUR
+    asia_t = [t for _, t, _ in ASIA]
+    tickers = [t for _, t in US_INDICES + US_STOCKS] + asia_t
+    prev_closes = {}
+    # 當天發送：日韓用開盤漲跌幅；回測或補發：日韓用當天收盤漲跌幅（舊行為）
+    q = fetch_pct(tickers, today, include_today=() if live else set(asia_t), prev_closes=prev_closes)
     log(f"  quotes {len(q)}/{len(tickers)}")
+    opens = fetch_asia_open(today, prev_closes) if live else {}
     idx = "、".join(f"{n} {fmt_pct(q.get(t))}" for n, t in US_INDICES)
-    asia = "，".join(f"{n} {fmt_pct(q.get(t))}" for n, t in ASIA)
+    asia = "，".join(f"{n}開盤 {fmt_pct(opens[t])}" if t in opens
+                    else f"{n} {fmt_pct(q.get(t))}" + ("（前收）" if live else "")
+                    for n, t, _ in ASIA)
     stocks = sorted(US_STOCKS, key=lambda x: q.get(x[1], -1e9), reverse=True)
     us = "、".join(f"{n} {fmt_pct(q.get(t))}" for n, t in stocks)
     return f"{idx}\n{asia}\n\n美股重點\n{us}"
