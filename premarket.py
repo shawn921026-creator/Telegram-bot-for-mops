@@ -26,7 +26,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from fetch import (BOT_TOKEN, CHAT_ID, fetch_material_detail,  # noqa: F401
@@ -169,21 +169,26 @@ def fetch_pct(tickers, before, include_today=(), prev_closes=None):
 
 
 def tv_quotes(symbols):
-    """TradingView scanner（日經、KOSPI 是即時串流）→ {symbol: (現價, 開盤, 漲跌幅%)}"""
+    """TradingView scanner（日經、KOSPI 是即時串流）→ {symbol: (開盤跳空%, 日K日期)}
+    gap＝開盤價相對前一日收盤的漲跌幅；time＝日K的 UTC 00:00 時間戳，用來確認是今天這盤。"""
     body = json.dumps({"symbols": {"tickers": list(symbols)},
-                       "columns": ["close", "open", "change"]}).encode()
+                       "columns": ["gap", "time"]}).encode()
     req = urllib.request.Request("https://scanner.tradingview.com/global/scan", data=body,
                                  headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=15) as r:
         data = json.loads(r.read())
-    return {row["s"]: tuple(row["d"]) for row in data.get("data", [])}
+    out = {}
+    for row in data.get("data", []):
+        gap, ts = row["d"]
+        d = datetime.fromtimestamp(ts, timezone.utc).date() if ts else None
+        out[row["s"]] = (gap, d)
+    return out
 
 
-def fetch_asia_open(today, prev_closes):
-    """日韓 09:00（台北 08:00）開盤 → 開盤價相對前一日收盤的漲跌幅。
-    yfinance／Yahoo 的日經延遲 15 分、KOSPI 更久，所以開盤價改抓 TradingView 即時報價。
-    驗證：TradingView 漲跌幅回推的前收要等於 yfinance 前收，才代表已是今天這盤
-    （還沒開盤或休市時，TradingView 顯示的是上一盤，會對不上）。"""
+def fetch_asia_open(today, prev_closes=None):
+    """日韓 09:00（台北 08:00）開盤 → 開盤價相對前一日收盤的漲跌幅（TradingView gap 欄位）。
+    yfinance／Yahoo 的日經延遲 15 分、KOSPI 更久，前收也常缺最新一天（12/15 曾缺 12/14），所以全改用 TradingView。
+    驗證：日K日期要等於今天，才代表已是今天這盤（還沒開盤或休市時是上一盤）。"""
     start = datetime.combine(today, datetime.min.time()).replace(hour=ASIA_OPEN_AT[0], minute=ASIA_OPEN_AT[1])
     deadline = start.replace(hour=ASIA_OPEN_DEADLINE[0], minute=ASIA_OPEN_DEADLINE[1])
     wait = (start - datetime.now()).total_seconds()
@@ -197,14 +202,11 @@ def fetch_asia_open(today, prev_closes):
             log(f"  ⚠ TradingView: {e}")
             q = {}
         for _, t, sym in ASIA:
-            prev = prev_closes.get(t)
-            if t in out or not prev or sym not in q:
+            if t in out or sym not in q:
                 continue
-            last, op, chg = q[sym]
-            if None in (last, op, chg):
-                continue
-            if abs(last / (1 + chg / 100) / prev - 1) < 0.0005:   # 回推前收 ≈ yfinance 前收
-                out[t] = (op / prev - 1) * 100
+            gap, d = q[sym]
+            if gap is not None and d == today:
+                out[t] = gap
         if len(out) == len(ASIA) or datetime.now() >= deadline:
             break
         time.sleep(15)
@@ -270,12 +272,14 @@ def find_ctee_premarket(today):
 
 
 def parse_ctee_premarket(page):
-    """依序掃 h3（利多因子/利空因子）與 p，回傳 [(sign, 段落)]"""
+    """依序掃 h2/h3（利多因子/利空因子）與 p，回傳 [(sign, 段落)]"""
     items, sign = [], None
-    for m in re.finditer(r"<h3[^>]*>(.*?)</h3>|<p[^>]*>(.*?)</p>", page, re.S):
+    # 2026-12-15 起改版：因子標題改成 <h2><span>利多因子</span></h2>，個別新聞小標也用 h2 → 只在標題含利多/利空時切換
+    for m in re.finditer(r"<h[23][^>]*>(.*?)</h[23]>|<p[^>]*>(.*?)</p>", page, re.S):
         if m.group(1) is not None:
             h = _clean(m.group(1))
-            sign = "+" if "利多" in h else "-" if "利空" in h else None
+            if "利多因子" in h or "利空因子" in h:
+                sign = "+" if "利多" in h else "-"
             continue
         if not sign:
             continue
